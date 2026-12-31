@@ -1,29 +1,43 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>deadlock-ranks</title>
-<p>Rank lookup page for a personal Deadlock mod. It asks deadlock-api.com for ranks and passes them to the game. Nothing is stored except a 30 minute cache in this browser.</p>
+<p>Rank lookup page for a personal Deadlock mod. It asks deadlock-api.com for ranks and passes them to the game. Nothing is stored except a 30 minute cache in this browser. Version 2.</p>
 <script>
 // Used by the mod as  #r=<request>&a=<account ids>   or   #r=<request>&lb=<region>&h=<hero id>
 // The game can only read a page's title, so answers are sent as titles:  PK1|<request>|<part>/<parts>|<text>
 "use strict";
-var API = "https://api.deadlock-api.com/v1/", CHUNK = 3600, BATCH = 400, KEEP = 30 * 60 * 1000;
+var API = "https://api.deadlock-api.com/v1/", CHUNK = 3600, BATCH = 200, MAX_SAME_NAME = 8, MAX_IDS = 3000, KEEP = 30 * 60 * 1000;
 var REGIONS = ["NAmerica", "SAmerica", "Europe", "Asia", "Oceania"];
 
-function get(path) {
-  return fetch(API + path).then(function (r) {
-    if (!r.ok) throw new Error(r.status === 429 ? "busy" : "http " + r.status);
+function get(path, seconds) {
+  var stop = new AbortController(), timer = setTimeout(function () { stop.abort(); }, seconds * 1000);
+  return fetch(API + path, { signal: stop.signal }).then(function (r) {
+    if (!r.ok) throw new Error(r.status === 429 ? "rate limit" : "http " + r.status);
     return r.json();
-  });
+  }).catch(function (e) {
+    throw stop.signal.aborted ? new Error("too slow") : e;
+  }).finally(function () { clearTimeout(timer); });
 }
 function good(p) { return p && p.rank >= 1 && p.rank <= 11 && p.subrank >= 1 && p.subrank <= 6; }
+// Ranks by account id. A batch that fails is skipped; it is an error only when no batch worked.
 function ranksOf(ids) {
-  var parts = [], out = {};
+  var parts = [], out = {}, worked = 0, error = null;
   for (var i = 0; i < ids.length; i += BATCH) parts.push(ids.slice(i, i + BATCH));
-  return parts.reduce(function (before, part) {
-    return before.then(function () { return get("players/rank?account_ids=" + part.join(",")); }).then(function (rows) {
+  function next() {
+    var part = parts.shift();
+    if (!part) return Promise.resolve();
+    return get("players/rank?account_ids=" + part.join(","), 12).then(function (rows) {
+      worked++;
       rows.forEach(function (p) { if (good(p)) out[p.account_id] = p.rank * 6 + p.subrank - 1; });
-    });
-  }, Promise.resolve()).then(function () { return out; });
+    }, function (e) {
+      error = e;
+      if (e.message === "rate limit") parts = []; // asking on would only make it worse
+    }).then(next);
+  }
+  return Promise.all([next(), next(), next()]).then(function () {
+    if (error && !worked) throw new Error("ranks: " + error.message);
+    return { ranks: out, complete: !error };
+  });
 }
 function pad(n, len) { var s = n.toString(36); while (s.length < len) s = "0" + s; return s; }
 function nameHash(name) { // the mod has the same function
@@ -33,23 +47,33 @@ function nameHash(name) { // the mod has the same function
 }
 // Each player is 6 characters: 4 for the name, 2 for the rank (+100 when several ranked accounts share the name).
 function leaderboard(region, hero) {
-  return get("leaderboard/" + region + (hero ? "/" + hero : "")).then(function (lb) {
-    var ids = {};
-    lb.entries.forEach(function (e) { e.possible_account_ids.forEach(function (id) { ids[id] = 1; }); });
-    return ranksOf(Object.keys(ids)).then(function (ranks) {
-      return lb.entries.map(function (e) {
-        var found = e.possible_account_ids.map(function (id) { return ranks[id]; }).filter(Boolean);
-        if (!e.account_name || !found.length) return "";
-        return nameHash(e.account_name) + pad(Math.max.apply(null, found) + (found.length > 1 ? 100 : 0), 2);
-      }).join("");
+  return get("leaderboard/" + region + (hero ? "/" + hero : ""), 30).catch(function (e) {
+    throw new Error("leaderboard: " + e.message);
+  }).then(function (lb) {
+    // The service lists every account that has the name. For a common name that is thousands, and useless: skip those.
+    // Names with the fewest accounts go first, so the surest ranks fit in the limit.
+    var usable = lb.entries.filter(function (e) {
+      return e.account_name && e.possible_account_ids.length && e.possible_account_ids.length <= MAX_SAME_NAME;
+    });
+    var ids = {}, count = 0;
+    usable.slice().sort(function (a, b) { return a.possible_account_ids.length - b.possible_account_ids.length; }).forEach(function (e) {
+      if (count + e.possible_account_ids.length > MAX_IDS) return;
+      e.possible_account_ids.forEach(function (id) { if (!ids[id]) { ids[id] = 1; count++; } });
+    });
+    if (!count) throw new Error("leaderboard: empty");
+    return ranksOf(Object.keys(ids)).then(function (found) {
+      return { complete: found.complete, text: usable.map(function (e) {
+        var known = e.possible_account_ids.map(function (id) { return found.ranks[id]; }).filter(Boolean);
+        return known.length ? nameHash(e.account_name) + pad(Math.max.apply(null, known) + (known.length > 1 ? 100 : 0), 2) : "";
+      }).join("") };
     });
   });
 }
 function cached(key, make) {
   try { var c = JSON.parse(localStorage.getItem(key)); if (c && Date.now() - c.at < KEEP) return Promise.resolve(c.v); } catch (e) {}
   return make().then(function (v) {
-    try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), v: v })); } catch (e) {}
-    return v;
+    if (v.complete) try { localStorage.setItem(key, JSON.stringify({ at: Date.now(), v: v.text })); } catch (e) {}
+    return v.text;
   });
 }
 var latest = "";
@@ -67,9 +91,9 @@ function run() {
   if (!/^[a-z0-9]{1,20}$/.test(r) || r === latest) return;
   latest = r;
   if (a && /^\d{1,10}(,\d{1,10}){0,11}$/.test(a)) {
-    work = ranksOf(a.split(",")).then(function (m) { return Object.keys(m).map(function (id) { return id + ":" + m[id]; }).join(","); });
+    work = ranksOf(a.split(",")).then(function (found) { var m = found.ranks; return Object.keys(m).map(function (id) { return id + ":" + m[id]; }).join(","); });
   } else if (REGIONS.indexOf(lb) >= 0 && /^\d{1,4}$/.test(h)) {
-    work = cached("lb." + lb + "." + h, function () { return leaderboard(lb, Number(h)); });
+    work = cached("lb2." + lb + "." + h, function () { return leaderboard(lb, Number(h)); });
   } else return;
   work.then(function (t) { send(r, "ok" + t); }, function (e) { send(r, "no" + (e && e.message || "error")); });
 }
