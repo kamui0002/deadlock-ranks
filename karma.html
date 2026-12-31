@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>deadlock-karma</title>
+<p>Vote storage for a personal Deadlock mod. Votes are kept only in the browser that opens this page (for the mod: the game's own). This page sends nothing anywhere.</p>
+<script>
+// #r=<request>&op=get&m=<match>&a=<account ids>          the votes for these players
+// #r=<request>&op=set&m=<match>&a=<account id>&v=1|-1|0  vote on a player for one match (0 takes it back)
+// Answer, in the page title:  PK1|<request>|1/1|ok<account>:<ups>:<downs>:<vote in this match>,...
+"use strict";
+var latest = "";
+function load(account) { // {match: 1 or -1}
+  var votes = {};
+  (localStorage.getItem("karma." + account) || "").split(",").forEach(function (part) {
+    var m = /^(\d+):(1|-1)$/.exec(part);
+    if (m) votes[m[1]] = Number(m[2]);
+  });
+  return votes;
+}
+function report(account, match) {
+  var votes = load(account), up = 0, down = 0;
+  Object.keys(votes).forEach(function (m) { if (votes[m] > 0) up++; else down++; });
+  return [account, up, down, votes[match] || 0].join(":");
+}
+function set(account, match, vote) {
+  var votes = load(account), key = "karma." + account;
+  if (vote) votes[match] = vote; else delete votes[match];
+  var text = Object.keys(votes).map(function (m) { return m + ":" + votes[m]; }).join(",");
+  if (text) localStorage.setItem(key, text); else localStorage.removeItem(key);
+  if ((load(account)[match] || 0) !== vote) throw new Error("not saved");
+}
+function run() {
+  var q = new URLSearchParams(location.hash.slice(1)), r = q.get("r") || "", op = q.get("op"), m = q.get("m") || "", a = q.get("a") || "", v = q.get("v"), text;
+  if (!/^[a-z0-9]{1,20}$/.test(r) || r === latest || !/^\d{1,20}$/.test(m) || !/^[1-9]\d{0,9}(,[1-9]\d{0,9}){0,23}$/.test(a)) return;
+  latest = r;
+  try {
+    if (op === "set") {
+      if (a.indexOf(",") >= 0 || !/^(1|-1|0)$/.test(v)) return;
+      set(a, m, Number(v));
+    } else if (op !== "get") return;
+    text = "ok" + a.split(",").map(function (id) { return report(id, m); }).join(",");
+  } catch (e) {
+    text = "no" + (e && e.message || "error");
+  }
+  document.title = "PK1|" + r + "|1/1|" + text;
+}
+window.addEventListener("hashchange", run);
+run();
+</script>
